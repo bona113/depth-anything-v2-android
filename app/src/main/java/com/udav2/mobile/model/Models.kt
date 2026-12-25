@@ -111,12 +111,12 @@ enum class ReliefMaterial(
     val specStrength: Float,
     val shininess: Float
 ) {
-    WALNUT("Walnut", 0.44f, 0.27f, 0.16f, 0.28f, 24f),
-    OAK("Oak Wood", 0.72f, 0.56f, 0.37f, 0.22f, 18f),
-    CLAY("Sculpt Clay", 0.76f, 0.46f, 0.36f, 0.18f, 16f),
-    MARBLE("Marble", 0.90f, 0.90f, 0.88f, 0.40f, 36f),
-    BRONZE("Bronze", 0.68f, 0.50f, 0.25f, 0.72f, 48f),
-    SILVER("Silver", 0.80f, 0.82f, 0.85f, 0.82f, 64f)
+    GOLD_RELIEF("CNC Gold", 0.80f, 0.63f, 0.34f, 0.45f, 32f),
+    CLAY("Sculpt Clay", 0.78f, 0.72f, 0.66f, 0.22f, 22f),
+    MARBLE("Ivory Stone", 0.90f, 0.89f, 0.86f, 0.32f, 30f),
+    WALNUT("Walnut", 0.50f, 0.32f, 0.20f, 0.26f, 24f),
+    BRONZE("Bronze", 0.68f, 0.50f, 0.28f, 0.62f, 44f),
+    SILVER("Silver", 0.80f, 0.82f, 0.85f, 0.72f, 56f)
 }
 
 enum class SculptBrushMode(val label: String) {
@@ -134,19 +134,20 @@ enum class StlMeshDensity(val maxGrid: Int, val label: String) {
 }
 
 enum class AutoCleanPreset(val label: String, val subtitle: String) {
-    BALANCED("Auto Clean", "Balanced detail & smooth"),
-    PORTRAIT("Portrait", "Silky skin, sharp hair"),
-    CARVING("Intricate", "Max filigree & edge snap")
+    BALANCED("VQ Smooth", "Silky CNC polish + detail"),
+    PORTRAIT("Portrait Pro", "Creamy face, zero pitting"),
+    CARVING("Intricate", "Crisp filigree & scrolls")
 }
 
 data class ReliefSettings(
-    val autoCleanEnabled: Boolean = false,
+    val autoCleanEnabled: Boolean = true,
     val autoCleanPreset: AutoCleanPreset = AutoCleanPreset.BALANCED,
+    val vqPolish: Float = 0.55f,        // 0f..1f — Domain Transform VQ Smooth + Ball-Nose CNC polish
     val zLimit: Float = 0.0f,           // 0f..0.75f — VistaSculpt background cut & flatten
     val gamma: Float = 1.0f,            // 0.35f..2.5f — bas-relief height curve
     val contrast: Float = 1.0f,         // 0.5f..2.0f — relief punch
-    val smoothStrength: Float = 0.20f,  // 0f..1f — edge-preserving bilateral smooth
-    val fineDetail: Float = 0.25f,      // 0f..1f — high-pass micro-detail carving boost
+    val smoothStrength: Float = 0.25f,  // 0f..1f — final ball-nose surface polish
+    val fineDetail: Float = 0.20f,      // 0f..1f — subtle curvature-safe micro-detail
     val frameMode: ReliefFrameMode = ReliefFrameMode.NONE,
     val frameMargin: Float = 0.08f,     // 0.03f..0.22f
     val invertDepth: Boolean = false,

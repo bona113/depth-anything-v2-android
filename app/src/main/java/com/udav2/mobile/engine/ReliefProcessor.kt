@@ -82,49 +82,54 @@ object ReliefProcessor {
             if (settings.invertDepth) 1f - v else v
         }
 
-        // 0. AI Auto Detail & Clean (median despeckle + percentile trim + RGB-guided edge snap + adaptive detail)
+        // 0. VQ Smooth Pro / AI Auto Clean (median despeckle + Domain Transform large-radius edge-preserving polish)
         if (settings.autoCleanEnabled) {
             buf = AutoReliefEnhancer.enhanceDepth(
                 srcDepth = buf,
                 w = w,
                 h = h,
                 pre = autoCleanPre,
-                preset = settings.autoCleanPreset
+                preset = settings.autoCleanPreset,
+                vqPolishStrength = settings.vqPolish
+            )
+        } else if (settings.vqPolish > 0.02f) {
+            val sizeScale = (max(w, h) / 518f).coerceIn(0.6f, 2.2f)
+            buf = AutoReliefEnhancer.domainTransformSmooth(
+                src = buf,
+                w = w,
+                h = h,
+                sigmaS = (8f + settings.vqPolish * 28f) * sizeScale,
+                sigmaR = 0.14f + settings.vqPolish * 0.12f,
+                iterations = 3
             )
         }
 
-        // 1. Edge-preserving bilateral smoothing (before Z-limit so background noise flattens cleanly)
-        if (settings.smoothStrength > 0.01f) {
-            val passes = if (settings.smoothStrength > 0.65f) 2 else 1
-            val sigmaRange = 0.05f + settings.smoothStrength * 0.12f
-            val blend = settings.smoothStrength.coerceIn(0f, 1f)
-            var smoothed = buf
-            repeat(passes) {
-                smoothed = bilateralFilter5x5(smoothed, w, h, sigmaRange)
-            }
-            buf = FloatArray(n) { i -> buf[i] * (1f - blend) + smoothed[i] * blend }
-        }
-
-        // 2. Z-Limit (VistaSculpt background floor cut & smooth ramp)
+        // 1. Z-Limit (VistaSculpt background floor cut with anti-aliased bevel ramp)
         val zLim = settings.zLimit.coerceIn(0f, 0.80f)
-        val invSpan = 1f / (1f - zLim).coerceAtLeast(0.05f)
-        for (i in 0 until n) {
-            val v = buf[i]
-            buf[i] = if (v <= zLim) {
-                0f
-            } else {
-                val t = ((v - zLim) * invSpan).coerceIn(0f, 1f)
-                // Gentle floor ease-in over lowest 6% so CNC bit doesn't hit a vertical cliff
-                if (t < 0.06f) {
-                    val s = t / 0.06f
-                    (s * s * (3f - 2f * s)) * 0.06f
+        if (zLim > 0.001f) {
+            val invSpan = 1f / (1f - zLim).coerceAtLeast(0.05f)
+            val mask = FloatArray(n)
+            for (i in 0 until n) {
+                val v = buf[i]
+                if (v <= zLim) {
+                    buf[i] = 0f
+                    mask[i] = 0f
                 } else {
-                    t
+                    val t = ((v - zLim) * invSpan).coerceIn(0f, 1f)
+                    buf[i] = t
+                    mask[i] = smoothstep(0f, 0.09f, t)
                 }
             }
+            // Anti-alias the silhouette mask so diagonal edges (hat brim, jaw, shoulders) form
+            // a clean beveled CNC ramp with zero sawtooth zippering!
+            val bevelRadius = (max(w, h) / 360f).toInt().coerceIn(1, 3)
+            val smoothMask = AutoReliefEnhancer.gaussianBlurSeparable(mask, w, h, radius = bevelRadius)
+            for (i in 0 until n) {
+                buf[i] *= smoothMask[i]
+            }
         }
 
-        // 3. Relief Gamma & S-Curve Contrast
+        // 2. Relief Gamma & S-Curve Contrast
         val gamma = settings.gamma.coerceIn(0.30f, 2.50f)
         val contrast = settings.contrast.coerceIn(0.50f, 2.00f)
         for (i in 0 until n) {
@@ -138,12 +143,28 @@ object ReliefProcessor {
             }
         }
 
-        // 4. Micro-Detail Carving Fusion (attenuated to 0 on the flattened background)
-        if (microDetail != null && microDetail.size == n && settings.fineDetail > 0.01f) {
-            val strength = settings.fineDetail * 0.11f
+        // 3. Single, controlled micro-detail fusion (ZERO double-embossing; uses softDetail & textureEnergy to avoid pitting)
+        if (settings.fineDetail > 0.01f) {
+            val detailSrc = autoCleanPre?.softDetail ?: microDetail
+            val energyMask = autoCleanPre?.textureEnergy
+            if (detailSrc != null && detailSrc.size == n) {
+                val strength = settings.fineDetail * 0.052f
+                for (i in 0 until n) {
+                    val fgMask = smoothstep(0.04f, 0.20f, buf[i])
+                    val texWeight = if (energyMask != null) (0.20f + 0.80f * energyMask[i]) else 1f
+                    buf[i] = (buf[i] + detailSrc[i] * strength * fgMask * texWeight).coerceIn(0f, 1f)
+                }
+            }
+        }
+
+        // 4. Final CNC Ball-Nose Surface Polish (resolution-aware Gaussian + bilateral polish removes all pixel chatter)
+        if (settings.smoothStrength > 0.01f) {
+            val sizeScale = (max(w, h) / 518f).coerceIn(0.6f, 2.0f)
+            val gRadius = ((1f + settings.smoothStrength * 3.5f) * sizeScale).toInt().coerceIn(1, 6)
+            val polished = AutoReliefEnhancer.gaussianBlurSeparable(buf, w, h, radius = gRadius)
+            val blend = (settings.smoothStrength * 0.85f).coerceIn(0f, 0.88f)
             for (i in 0 until n) {
-                val mask = smoothstep(0.01f, 0.12f, buf[i])
-                buf[i] = (buf[i] + microDetail[i] * strength * mask).coerceIn(0f, 1f)
+                buf[i] = (buf[i] * (1f - blend) + polished[i] * blend).coerceIn(0f, 1f)
             }
         }
 

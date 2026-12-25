@@ -61,8 +61,8 @@ data class ReliefStudioState(
     val settings: ReliefSettings = ReliefSettings(),
     val processedHeightMap: FloatArray? = null,
     val shadedBitmap: Bitmap? = null,
-    val material: ReliefMaterial = ReliefMaterial.WALNUT,
-    val lightAngleDeg: Float = 38f,
+    val material: ReliefMaterial = ReliefMaterial.GOLD_RELIEF,
+    val lightAngleDeg: Float = 42f,
     val brushMode: SculptBrushMode = SculptBrushMode.NONE,
     val brushSizeNorm: Float = 0.08f,
     val brushStrength: Float = 0.55f,
@@ -459,6 +459,7 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
 
         val geometryChanged = old.autoCleanEnabled != updated.autoCleanEnabled ||
             old.autoCleanPreset != updated.autoCleanPreset ||
+            old.vqPolish != updated.vqPolish ||
             old.zLimit != updated.zLimit ||
             old.gamma != updated.gamma ||
             old.contrast != updated.contrast ||

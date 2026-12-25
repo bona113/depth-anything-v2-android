@@ -28,6 +28,8 @@ class ReliefProcessorTest {
         )
 
         val settings = ReliefSettings(
+            autoCleanEnabled = false,
+            vqPolish = 0f,
             zLimit = 0.40f,
             smoothStrength = 0f,
             fineDetail = 0f,

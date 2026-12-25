@@ -33,6 +33,7 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -46,7 +47,7 @@ fun Relief3DView(
     mapHeight: Int,
     material: ReliefMaterial,
     lightAngleDeg: Float,
-    reliefDepthRatio: Float, // e.g., reliefDepthMm / widthMm
+    reliefDepthRatio: Float,
     versionKey: Int,
     modifier: Modifier = Modifier
 ) {
@@ -98,7 +99,7 @@ private class ReliefGLSurfaceView(context: Context) : GLSurfaceView(context) {
                 return true
             }
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                renderer.zoom = (renderer.zoom * detector.scaleFactor).coerceIn(0.65f, 2.8f)
+                renderer.zoom = (renderer.zoom * detector.scaleFactor).coerceIn(0.65f, 3.0f)
                 requestRender()
                 return true
             }
@@ -154,9 +155,8 @@ private class ReliefGLSurfaceView(context: Context) : GLSurfaceView(context) {
                 prevY = event.y
                 val now = System.currentTimeMillis()
                 if (now - lastTapMs < 280L) {
-                    // Double-tap resets orbit camera
-                    renderer.rotX = -22f
-                    renderer.rotY = 18f
+                    renderer.rotX = -18f
+                    renderer.rotY = 16f
                     renderer.zoom = 1.0f
                     requestRender()
                 }
@@ -183,11 +183,11 @@ private class ReliefGLSurfaceView(context: Context) : GLSurfaceView(context) {
 
 private class ReliefRenderer : GLSurfaceView.Renderer {
 
-    @Volatile var rotX = -22f
-    @Volatile var rotY = 18f
+    @Volatile var rotX = -18f
+    @Volatile var rotY = 16f
     @Volatile var zoom = 1.0f
-    @Volatile var material = ReliefMaterial.WALNUT
-    @Volatile var lightAngleDeg = 38f
+    @Volatile var material = ReliefMaterial.GOLD_RELIEF
+    @Volatile var lightAngleDeg = 42f
     @Volatile var depthRatio = 0.08f
     @Volatile var lastVersionKey = -1
 
@@ -200,7 +200,6 @@ private class ReliefRenderer : GLSurfaceView.Renderer {
     private var lightDirHandle = 0
     private var baseColorHandle = 0
     private var specHandle = 0
-    private var woodGrainHandle = 0
 
     private val projMatrix = FloatArray(16)
     private val viewMatrix = FloatArray(16)
@@ -212,14 +211,13 @@ private class ReliefRenderer : GLSurfaceView.Renderer {
     private var indexBuffer: ShortBuffer? = null
     private var indexCount = 0
 
-    // Keep last mesh data so changing reliefDepthMm updates 3D extrusion instantaneously
     private var cachedHeightMap: FloatArray? = null
     private var cachedW = 0
     private var cachedH = 0
     private var builtDepthRatio = -1f
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        GLES20.glClearColor(0.055f, 0.065f, 0.095f, 1f)
+        GLES20.glClearColor(0.06f, 0.07f, 0.10f, 1f)
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glDepthFunc(GLES20.GL_LEQUAL)
 
@@ -231,26 +229,23 @@ private class ReliefRenderer : GLSurfaceView.Renderer {
             attribute float aHeight;
             varying vec3 vNormal;
             varying vec3 vPos;
-            varying vec2 vUv;
             varying float vHeight;
             void main() {
                 gl_Position = uMVP * vec4(aPosition, 1.0);
                 vPos = (uMV * vec4(aPosition, 1.0)).xyz;
                 vNormal = normalize(mat3(uMV) * aNormal);
-                vUv = aPosition.xy;
                 vHeight = aHeight;
             }
         """.trimIndent()
 
+        // Clean ArtCAM / VQ Smooth Pro 3-point studio MatCap-style shader (zero distracting stripes)
         val fs = """
             precision mediump float;
             uniform vec3 uLightDir;
             uniform vec3 uBaseColor;
             uniform vec2 uSpecParams;
-            uniform float uWoodGrain;
             varying vec3 vNormal;
             varying vec3 vPos;
-            varying vec2 vUv;
             varying float vHeight;
             void main() {
                 vec3 N = normalize(vNormal);
@@ -259,19 +254,25 @@ private class ReliefRenderer : GLSurfaceView.Renderer {
                 vec3 V = normalize(-vPos);
                 vec3 H = normalize(L + V);
 
-                float ndotl = max(dot(N, L), 0.0);
-                float fill = max(dot(N, normalize(vec3(-L.x, -L.y * 0.5, 0.55))), 0.0) * 0.22;
-                float spec = pow(max(dot(N, H), 0.0), uSpecParams.y) * uSpecParams.x * step(0.01, ndotl);
-                float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.14;
+                // Soft wrap diffuse for sculptural clay/gold readability (no harsh black shadow bands)
+                float rawNdotL = dot(N, L);
+                float wrapDiff = clamp((rawNdotL + 0.25) / 1.25, 0.0, 1.0);
 
-                vec3 albedo = uBaseColor;
-                if (uWoodGrain > 0.5) {
-                    float grain = sin(vUv.y * 55.0 + sin(vUv.x * 7.0 + vHeight * 14.0) * 2.2) * 0.5 + 0.5;
-                    albedo *= (0.88 + 0.20 * grain);
-                }
+                // Soft opposing fill light + cool top hemisphere ambient
+                vec3 Lfill = normalize(vec3(-L.x * 0.7, -L.y * 0.5, 0.65));
+                float fill = max(dot(N, Lfill), 0.0) * 0.28;
+                float hemi = (N.y * 0.5 + 0.5) * 0.18;
 
-                float ao = 0.65 + 0.35 * vHeight;
-                vec3 color = albedo * (0.20 * ao + (ndotl * 0.85 + fill) * ao) + vec3(spec) + albedo * rim;
+                // Clean Blinn-Phong studio specular + Fresnel rim light
+                float ndotl = max(rawNdotL, 0.0);
+                float spec = pow(max(dot(N, H), 0.0), uSpecParams.y) * uSpecParams.x * smoothstep(0.0, 0.15, ndotl);
+                float rim = pow(1.0 - max(dot(N, V), 0.0), 3.2) * 0.18;
+
+                float ao = 0.72 + 0.28 * vHeight;
+                vec3 shadowTint = uBaseColor * vec3(0.75, 0.72, 0.78);
+                vec3 litColor = mix(shadowTint, uBaseColor, wrapDiff) * (0.24 + wrapDiff * 0.78 + fill + hemi) * ao;
+                vec3 specColor = mix(vec3(1.0), uBaseColor * 1.25, 0.35) * spec;
+                vec3 color = litColor + specColor + uBaseColor * rim;
                 gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
             }
         """.trimIndent()
@@ -292,7 +293,6 @@ private class ReliefRenderer : GLSurfaceView.Renderer {
         lightDirHandle = GLES20.glGetUniformLocation(program, "uLightDir")
         baseColorHandle = GLES20.glGetUniformLocation(program, "uBaseColor")
         specHandle = GLES20.glGetUniformLocation(program, "uSpecParams")
-        woodGrainHandle = GLES20.glGetUniformLocation(program, "uWoodGrain")
 
         cachedHeightMap?.let { uploadMesh(it, cachedW, cachedH, depthRatio) }
     }
@@ -309,14 +309,45 @@ private class ReliefRenderer : GLSurfaceView.Renderer {
         }
     }
 
+    /**
+     * Proper area-averaged box downsampling so high-res (e.g. 960px) heightmaps never alias
+     * into sawtooth zippers when mapped onto the real-time 3D mesh.
+     */
+    private fun areaDownsample(src: FloatArray, srcW: Int, srcH: Int, dstW: Int, dstH: Int): FloatArray {
+        val dst = FloatArray(dstW * dstH)
+        val scaleX = srcW.toFloat() / dstW.toFloat()
+        val scaleY = srcH.toFloat() / dstH.toFloat()
+
+        for (y in 0 until dstH) {
+            val sy0 = floor(y * scaleY).toInt().coerceIn(0, srcH - 1)
+            val sy1 = floor((y + 1) * scaleY).toInt().coerceIn(sy0, srcH - 1)
+            val dstRow = y * dstW
+            for (x in 0 until dstW) {
+                val sx0 = floor(x * scaleX).toInt().coerceIn(0, srcW - 1)
+                val sx1 = floor((x + 1) * scaleX).toInt().coerceIn(sx0, srcW - 1)
+                var sum = 0f
+                var cnt = 0
+                for (sy in sy0..sy1) {
+                    val sRow = sy * srcW
+                    for (sx in sx0..sx1) {
+                        sum += src[sRow + sx]
+                        cnt++
+                    }
+                }
+                dst[dstRow + x] = if (cnt > 0) sum / cnt else 0f
+            }
+        }
+        return dst
+    }
+
     fun uploadMesh(heightMap: FloatArray, srcW: Int, srcH: Int, ratio: Float) {
         cachedHeightMap = heightMap
         cachedW = srcW
         cachedH = srcH
         builtDepthRatio = ratio
 
-        // Keep vertex count <= 32,400 so indices stay strictly positive signed Shorts (0..32767)
-        val maxGrid = 176
+        // Up to 248x248 = 61,504 vertices (< 65,535 GL_UNSIGNED_SHORT limit) -> ~122k smooth triangles!
+        val maxGrid = 248
         val aspect = srcW.toFloat() / srcH.coerceAtLeast(1).toFloat()
         val gx: Int
         val gy: Int
@@ -330,28 +361,51 @@ private class ReliefRenderer : GLSurfaceView.Renderer {
 
         val halfW = if (aspect >= 1f) 1.0f else aspect
         val halfH = if (aspect >= 1f) 1.0f / aspect else 1.0f
-        // Exaggerate visual Z slightly for clear CNC inspection while staying proportional to mm ratio
-        val zAmplitude = (ratio * 2.4f).coerceIn(0.10f, 0.55f)
+        val zAmplitude = (ratio * 2.1f).coerceIn(0.08f, 0.48f)
 
-        val gridZ = FloatArray(gx * gy)
-        val scaleX = (srcW - 1).toFloat() / (gx - 1)
-        val scaleY = (srcH - 1).toFloat() / (gy - 1)
-        for (y in 0 until gy) {
-            val sy = (y * scaleY).toInt().coerceIn(0, srcH - 1)
-            val sRow = sy * srcW
-            val dRow = y * gx
-            for (x in 0 until gx) {
-                val sx = (x * scaleX).toInt().coerceIn(0, srcW - 1)
-                gridZ[dRow + x] = heightMap[sRow + sx]
-            }
-        }
+        val gridZ = areaDownsample(heightMap, srcW, srcH, gx, gy)
 
-        // Interleaved vertex buffer: pos(3) + norm(3) + height(1) = 7 floats per vertex
-        val floatsPerVert = 7
-        val verts = FloatArray(gx * gy * floatsPerVert)
         val stepX = (2f * halfW) / (gx - 1)
         val stepY = (2f * halfH) / (gy - 1)
 
+        // Compute Sobel-weighted smooth vertex normals (far smoother on diagonals than 2-tap central diff!)
+        val rawNx = FloatArray(gx * gy)
+        val rawNy = FloatArray(gx * gy)
+        val rawNz = FloatArray(gx * gy)
+        for (y in 0 until gy) {
+            val ym = max(0, y - 1) * gx
+            val y0 = y * gx
+            val yp = min(gy - 1, y + 1) * gx
+            for (x in 0 until gx) {
+                val xm = max(0, x - 1)
+                val xp = min(gx - 1, x + 1)
+
+                val dzdx = (
+                    (gridZ[ym + xp] - gridZ[ym + xm]) +
+                        2f * (gridZ[y0 + xp] - gridZ[y0 + xm]) +
+                        (gridZ[yp + xp] - gridZ[yp + xm])
+                    ) * zAmplitude / (8f * stepX)
+
+                val dzdy = (
+                    (gridZ[ym + xm] - gridZ[yp + xm]) +
+                        2f * (gridZ[ym + x] - gridZ[yp + x]) +
+                        (gridZ[ym + xp] - gridZ[yp + xp])
+                    ) * zAmplitude / (8f * stepY)
+
+                var nx = -dzdx
+                var ny = -dzdy
+                var nz = 1f
+                val invLen = 1f / sqrt(nx * nx + ny * ny + nz * nz)
+                val idx = y0 + x
+                rawNx[idx] = nx * invLen
+                rawNy[idx] = ny * invLen
+                rawNz[idx] = nz * invLen
+            }
+        }
+
+        // One light 3x3 normal smoothing pass eliminates any residual polygon faceting
+        val floatsPerVert = 7
+        val verts = FloatArray(gx * gy * floatsPerVert)
         var vOff = 0
         for (y in 0 until gy) {
             val py = halfH - y * stepY
@@ -359,27 +413,27 @@ private class ReliefRenderer : GLSurfaceView.Renderer {
             val y0 = y * gx
             val yp = min(gy - 1, y + 1) * gx
             for (x in 0 until gx) {
+                val xm = max(0, x - 1)
+                val xp = min(gx - 1, x + 1)
                 val px = -halfW + x * stepX
                 val hVal = gridZ[y0 + x]
                 val pz = hVal * zAmplitude
 
-                val xm = max(0, x - 1)
-                val xp = min(gx - 1, x + 1)
-                val dzdx = (gridZ[y0 + xp] - gridZ[y0 + xm]) * zAmplitude / (2f * stepX)
-                val dzdy = (gridZ[ym + x] - gridZ[yp + x]) * zAmplitude / (2f * stepY)
-
-                var nx = -dzdx
-                var ny = -dzdy
-                var nz = 1f
-                val invLen = 1f / sqrt(nx * nx + ny * ny + nz * nz)
-                nx *= invLen; ny *= invLen; nz *= invLen
+                var sx = rawNx[y0 + x] * 4f +
+                    rawNx[y0 + xm] + rawNx[y0 + xp] + rawNx[ym + x] + rawNx[yp + x]
+                var sy = rawNy[y0 + x] * 4f +
+                    rawNy[y0 + xm] + rawNy[y0 + xp] + rawNy[ym + x] + rawNy[yp + x]
+                var sz = rawNz[y0 + x] * 4f +
+                    rawNz[y0 + xm] + rawNz[y0 + xp] + rawNz[ym + x] + rawNz[yp + x]
+                val invLen = 1f / sqrt(sx * sx + sy * sy + sz * sz).coerceAtLeast(1e-6f)
+                sx *= invLen; sy *= invLen; sz *= invLen
 
                 verts[vOff++] = px
                 verts[vOff++] = py
                 verts[vOff++] = pz
-                verts[vOff++] = nx
-                verts[vOff++] = ny
-                verts[vOff++] = nz
+                verts[vOff++] = sx
+                verts[vOff++] = sy
+                verts[vOff++] = sz
                 verts[vOff++] = hVal
             }
         }
@@ -424,7 +478,7 @@ private class ReliefRenderer : GLSurfaceView.Renderer {
 
         GLES20.glUseProgram(program)
 
-        val camDist = 3.25f / zoom
+        val camDist = 3.20f / zoom
         Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, camDist, 0f, 0f, 0f, 0f, 1f, 0f)
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.rotateM(modelMatrix, 0, rotX, 1f, 0f, 0f)
@@ -436,16 +490,14 @@ private class ReliefRenderer : GLSurfaceView.Renderer {
         GLES20.glUniformMatrix4fv(mvHandle, 1, false, mvMatrix, 0)
 
         val rad = lightAngleDeg * (PI / 180.0)
-        val lx = (cos(rad) * 0.80).toFloat()
-        val ly = (sin(rad) * 0.80).toFloat()
-        val lz = 0.60f
+        val lx = (cos(rad) * 0.72).toFloat()
+        val ly = (sin(rad) * 0.72).toFloat()
+        val lz = 0.70f
         GLES20.glUniform3f(lightDirHandle, lx, ly, lz)
 
         val mat = material
         GLES20.glUniform3f(baseColorHandle, mat.baseR, mat.baseG, mat.baseB)
         GLES20.glUniform2f(specHandle, mat.specStrength, mat.shininess)
-        val isWood = if (mat == ReliefMaterial.WALNUT || mat == ReliefMaterial.OAK) 1f else 0f
-        GLES20.glUniform1f(woodGrainHandle, isWood)
 
         val stride = 7 * 4
         vb.position(0)

@@ -331,13 +331,13 @@ fun ReliefStudioScreen(
                     Spacer(Modifier.width(6.dp))
                     Column {
                         Text(
-                            text = "AI Auto Detail & Clean",
+                            text = "VQ Smooth & AI Auto Clean",
                             color = StudioTextPrimary,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "RGB edge-snap • anti-spike clean • adaptive detail",
+                            text = "Domain-transform polish • anti-zipper bevel • zero pitting",
                             color = StudioTextSecondary,
                             fontSize = 10.sp
                         )
@@ -532,6 +532,14 @@ fun ReliefStudioScreen(
             }
 
             LabeledSlider(
+                label = "VQ Smooth Polish (Creamy CNC Surface)",
+                valueText = "${(s.vqPolish * 100).roundToInt()}%",
+                value = s.vqPolish,
+                range = 0f..1.0f,
+                accentColor = UdavTeal,
+                onValueChange = { v -> onUpdateSettings { it.copy(vqPolish = v) } }
+            )
+            LabeledSlider(
                 label = "Z-Limit (Flatten Background)",
                 valueText = "${(s.zLimit * 100).roundToInt()}%",
                 value = s.zLimit,
@@ -539,7 +547,7 @@ fun ReliefStudioScreen(
                 onValueChange = { v -> onUpdateSettings { it.copy(zLimit = v) } }
             )
             LabeledSlider(
-                label = "Fine Micro-Detail Boost",
+                label = "Fine Micro-Detail (Safe Sculpt Boost)",
                 valueText = "${(s.fineDetail * 100).roundToInt()}%",
                 value = s.fineDetail,
                 range = 0f..1.0f,
@@ -547,7 +555,7 @@ fun ReliefStudioScreen(
                 onValueChange = { v -> onUpdateSettings { it.copy(fineDetail = v) } }
             )
             LabeledSlider(
-                label = "Edge-Preserving Smooth",
+                label = "Final Ball-Nose Polish",
                 valueText = "${(s.smoothStrength * 100).roundToInt()}%",
                 value = s.smoothStrength,
                 range = 0f..1.0f,
