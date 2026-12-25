@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.DepthAnythingV2" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF0D0F14</item>
+        <item name="android:navigationBarColor">#FF121620</item>
+        <item name="android:windowBackground">#FF0D0F14</item>
+    </style>
+</resources>
