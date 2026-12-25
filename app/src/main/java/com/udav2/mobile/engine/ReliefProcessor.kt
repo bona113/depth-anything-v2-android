@@ -71,7 +71,8 @@ object ReliefProcessor {
         depth: DepthResult,
         microDetail: FloatArray?,
         sculptDelta: FloatArray?,
-        settings: ReliefSettings
+        settings: ReliefSettings,
+        autoCleanPre: AutoCleanPrecompute? = null
     ): FloatArray {
         val w = depth.depthWidth
         val h = depth.depthHeight
@@ -79,6 +80,17 @@ object ReliefProcessor {
         var buf = FloatArray(n) { i ->
             val v = depth.normalizedDepth[i]
             if (settings.invertDepth) 1f - v else v
+        }
+
+        // 0. AI Auto Detail & Clean (median despeckle + percentile trim + RGB-guided edge snap + adaptive detail)
+        if (settings.autoCleanEnabled) {
+            buf = AutoReliefEnhancer.enhanceDepth(
+                srcDepth = buf,
+                w = w,
+                h = h,
+                pre = autoCleanPre,
+                preset = settings.autoCleanPreset
+            )
         }
 
         // 1. Edge-preserving bilateral smoothing (before Z-limit so background noise flattens cleanly)

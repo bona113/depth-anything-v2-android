@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.udav2.mobile.engine.AutoCleanPrecompute
+import com.udav2.mobile.engine.AutoReliefEnhancer
 import com.udav2.mobile.engine.ColormapRegistry
 import com.udav2.mobile.engine.DepthEngine
 import com.udav2.mobile.engine.MediaExporter
@@ -12,6 +14,7 @@ import com.udav2.mobile.engine.Png16Encoder
 import com.udav2.mobile.engine.ReliefProcessor
 import com.udav2.mobile.engine.StlExporter
 import com.udav2.mobile.engine.VideoDepthProcessor
+import com.udav2.mobile.model.AutoCleanPreset
 import com.udav2.mobile.model.BatchProgress
 import com.udav2.mobile.model.ColormapInfo
 import com.udav2.mobile.model.DepthModelVariant
@@ -119,6 +122,8 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
 
     // Cached relief buffers (kept off Compose state diffing for performance)
     private var cachedMicroDetail: FloatArray? = null
+    private var cachedAutoCleanPre: AutoCleanPrecompute? = null
+    private var cachedBaseHeight: FloatArray? = null
     private var sculptDelta: FloatArray? = null
     private val sculptUndoStack = ArrayDeque<FloatArray>()
     private var activeFlattenTarget = 0f
@@ -277,6 +282,8 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
             sculptDelta = null
             sculptUndoStack.clear()
             cachedMicroDetail = null
+            cachedAutoCleanPre = null
+            cachedBaseHeight = null
             _photoState.update {
                 it.copy(
                     sourceName = name,
@@ -324,38 +331,51 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
                     ) { stage ->
                         _photoState.update { it.copy(processingStage = stage) }
                     }
+
+                    val micro = ReliefProcessor.extractMicroDetail(bitmap, result.depthWidth, result.depthHeight)
+                    val autoPre = AutoReliefEnhancer.precomputeFromPhoto(bitmap, result.depthWidth, result.depthHeight)
+                    val delta = FloatArray(result.depthWidth * result.depthHeight)
+                    val heightMap = ReliefProcessor.processRelief(result, micro, delta, reliefSettings, autoPre)
+                    val shaded = ReliefProcessor.renderShadedReliefBitmap(heightMap, result.depthWidth, result.depthHeight, mat, lightDeg)
+
+                    val photoDepth = if (reliefSettings.autoCleanEnabled) {
+                        result.copy(normalizedDepth = heightMap)
+                    } else {
+                        result
+                    }
                     val previewScale = minOf(1f, 1280f / maxOf(bitmap.width, bitmap.height).toFloat())
                     val pw = (bitmap.width * previewScale).toInt().coerceAtLeast(1)
                     val ph = (bitmap.height * previewScale).toInt().coerceAtLeast(1)
-                    val cBmp = colormapRegistry.renderDepthBitmap(result, cmap.index, invert, false, pw, ph)
-                    val gBmp = colormapRegistry.renderDepthBitmap(result, cmap.index, invert, true, pw, ph)
+                    val cBmp = colormapRegistry.renderDepthBitmap(photoDepth, cmap.index, invert, false, pw, ph)
+                    val gBmp = colormapRegistry.renderDepthBitmap(photoDepth, cmap.index, invert, true, pw, ph)
 
-                    val micro = ReliefProcessor.extractMicroDetail(bitmap, result.depthWidth, result.depthHeight)
-                    val delta = FloatArray(result.depthWidth * result.depthHeight)
-                    val heightMap = ReliefProcessor.processRelief(result, micro, delta, reliefSettings)
-                    val shaded = ReliefProcessor.renderShadedReliefBitmap(heightMap, result.depthWidth, result.depthHeight, mat, lightDeg)
-
-                    Triple(Triple(result, cBmp, gBmp), Triple(micro, delta, heightMap), shaded)
+                    listOf(result, cBmp, gBmp, micro, autoPre, delta, heightMap, shaded)
                 }
 
-                val (photoTri, reliefTri, shadedBmp) = computed
-                cachedMicroDetail = reliefTri.first
-                sculptDelta = reliefTri.second
+                val result = computed[0] as DepthResult
+                val cBmp = computed[1] as Bitmap
+                val gBmp = computed[2] as Bitmap
+                cachedMicroDetail = computed[3] as FloatArray
+                cachedAutoCleanPre = computed[4] as AutoCleanPrecompute
+                sculptDelta = computed[5] as FloatArray
+                val heightMap = computed[6] as FloatArray
+                cachedBaseHeight = heightMap.copyOf()
+                val shadedBmp = computed[7] as Bitmap
                 sculptUndoStack.clear()
 
                 _modelReady.value = true
                 _photoState.update {
                     it.copy(
-                        depthResult = photoTri.first,
-                        colorizedBitmap = photoTri.second,
-                        grayscaleBitmap = photoTri.third,
+                        depthResult = result,
+                        colorizedBitmap = cBmp,
+                        grayscaleBitmap = gBmp,
                         isProcessing = false,
                         processingStage = null
                     )
                 }
                 _reliefState.update {
                     it.copy(
-                        processedHeightMap = reliefTri.third,
+                        processedHeightMap = heightMap,
                         shadedBitmap = shadedBmp,
                         meshVersionKey = it.meshVersionKey + 1,
                         canUndoSculpt = false,
@@ -376,9 +396,20 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun activePhotoDepthResult(): DepthResult? {
+        val raw = _photoState.value.depthResult ?: return null
+        val rState = _reliefState.value
+        val cleaned = rState.processedHeightMap
+        return if (rState.settings.autoCleanEnabled && cleaned != null && cleaned.size == raw.normalizedDepth.size) {
+            raw.copy(normalizedDepth = cleaned)
+        } else {
+            raw
+        }
+    }
+
     private fun rerenderCurrentPhoto() {
         val state = _photoState.value
-        val depth = state.depthResult ?: return
+        val depth = activePhotoDepthResult() ?: return
         val cmap = _selectedColormap.value
         val invert = state.invertDepth
         viewModelScope.launch {
@@ -394,6 +425,31 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- AI Auto Detail & Clean ---
+
+    fun runAiAutoDetailAndClean(preset: AutoCleanPreset = _reliefState.value.settings.autoCleanPreset) {
+        val dr = _photoState.value.depthResult ?: return
+        val current = _reliefState.value.settings
+        val recommended = AutoReliefEnhancer.computeRecommendedSettings(dr.normalizedDepth, current, preset)
+        _reliefState.update { it.copy(settings = recommended) }
+        val zPct = (recommended.zLimit * 100).toInt()
+        _photoState.update {
+            it.copy(statusMessage = "AI Auto Detail & Clean (${preset.label} • Auto Z-Limit ${zPct}%)")
+        }
+        scheduleReliefRecompute(debounceMs = 0L, syncPhotoTab = true)
+    }
+
+    fun toggleAutoClean(enabled: Boolean) {
+        val dr = _photoState.value.depthResult
+        if (enabled && dr != null) {
+            runAiAutoDetailAndClean(_reliefState.value.settings.autoCleanPreset)
+        } else {
+            _reliefState.update { it.copy(settings = it.settings.copy(autoCleanEnabled = false)) }
+            _photoState.update { it.copy(statusMessage = "AI Auto Clean paused (comparing raw depth)") }
+            scheduleReliefRecompute(debounceMs = 0L, syncPhotoTab = true)
+        }
+    }
+
     // --- 3D Relief Studio Controls & Finger Sculpting ---
 
     fun updateReliefSettings(transform: (ReliefSettings) -> ReliefSettings) {
@@ -401,7 +457,9 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
         val updated = transform(old)
         _reliefState.update { it.copy(settings = updated) }
 
-        val geometryChanged = old.zLimit != updated.zLimit ||
+        val geometryChanged = old.autoCleanEnabled != updated.autoCleanEnabled ||
+            old.autoCleanPreset != updated.autoCleanPreset ||
+            old.zLimit != updated.zLimit ||
             old.gamma != updated.gamma ||
             old.contrast != updated.contrast ||
             old.smoothStrength != updated.smoothStrength ||
@@ -411,13 +469,13 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
             old.invertDepth != updated.invertDepth
 
         if (geometryChanged) {
-            scheduleReliefRecompute(debounceMs = 45L)
+            scheduleReliefRecompute(debounceMs = 45L, syncPhotoTab = updated.autoCleanEnabled != old.autoCleanEnabled)
         }
     }
 
     fun resetReliefSettings() {
         _reliefState.update { it.copy(settings = ReliefSettings()) }
-        scheduleReliefRecompute(debounceMs = 0L)
+        scheduleReliefRecompute(debounceMs = 0L, syncPhotoTab = true)
     }
 
     fun setReliefMaterial(material: ReliefMaterial) {
@@ -479,8 +537,13 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
             flattenTargetHeight = activeFlattenTarget
         )
 
-        // Fast immediate update of heightmap + 2D shaded canvas for smooth finger drawing
-        val updatedMap = ReliefProcessor.processRelief(dr, cachedMicroDetail, delta, rState.settings)
+        // Fast 60fps preview update during drag using cachedBaseHeight + sculptDelta
+        val base = cachedBaseHeight
+        val updatedMap = if (base != null && base.size == delta.size) {
+            FloatArray(base.size) { i -> (base[i] + delta[i]).coerceIn(0f, 1f) }
+        } else {
+            ReliefProcessor.processRelief(dr, cachedMicroDetail, delta, rState.settings, cachedAutoCleanPre)
+        }
         val shaded = ReliefProcessor.renderShadedReliefBitmap(
             updatedMap, w, h, rState.material, rState.lightAngleDeg
         )
@@ -495,8 +558,8 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onSculptStrokeFinished() {
-        // Bump 3D mesh version so switching back to Orbit 3D immediately uploads the sculpted mesh
-        _reliefState.update { it.copy(meshVersionKey = it.meshVersionKey + 1) }
+        // Re-apply full pipeline (including frame mask) & bump 3D mesh version
+        scheduleReliefRecompute(debounceMs = 0L, syncPhotoTab = false)
     }
 
     fun undoSculpt() {
@@ -506,7 +569,7 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
         _reliefState.update {
             it.copy(canUndoSculpt = sculptUndoStack.isNotEmpty(), hasSculptEdits = hasAny)
         }
-        scheduleReliefRecompute(debounceMs = 0L)
+        scheduleReliefRecompute(debounceMs = 0L, syncPhotoTab = false)
     }
 
     fun resetSculpt() {
@@ -514,28 +577,37 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
         sculptDelta = FloatArray(dr.depthWidth * dr.depthHeight)
         sculptUndoStack.clear()
         _reliefState.update { it.copy(canUndoSculpt = false, hasSculptEdits = false) }
-        scheduleReliefRecompute(debounceMs = 0L)
+        scheduleReliefRecompute(debounceMs = 0L, syncPhotoTab = false)
     }
 
-    private fun scheduleReliefRecompute(debounceMs: Long) {
+    private fun scheduleReliefRecompute(debounceMs: Long, syncPhotoTab: Boolean = false) {
         reliefRecomputeJob?.cancel()
         reliefRecomputeJob = viewModelScope.launch {
             if (debounceMs > 0L) delay(debounceMs)
             val dr = _photoState.value.depthResult ?: return@launch
             val rState = _reliefState.value
-            val (heightMap, shaded) = withContext(Dispatchers.Default) {
-                val map = ReliefProcessor.processRelief(dr, cachedMicroDetail, sculptDelta, rState.settings)
+            val (baseMap, heightMap, shaded) = withContext(Dispatchers.Default) {
+                val base = ReliefProcessor.processRelief(dr, cachedMicroDetail, null, rState.settings, cachedAutoCleanPre)
+                val full = if (sculptDelta?.any { it != 0f } == true) {
+                    ReliefProcessor.processRelief(dr, cachedMicroDetail, sculptDelta, rState.settings, cachedAutoCleanPre)
+                } else {
+                    base
+                }
                 val bmp = ReliefProcessor.renderShadedReliefBitmap(
-                    map, dr.depthWidth, dr.depthHeight, rState.material, rState.lightAngleDeg
+                    full, dr.depthWidth, dr.depthHeight, rState.material, rState.lightAngleDeg
                 )
-                map to bmp
+                Triple(base, full, bmp)
             }
+            cachedBaseHeight = baseMap
             _reliefState.update {
                 it.copy(
                     processedHeightMap = heightMap,
                     shadedBitmap = shaded,
                     meshVersionKey = it.meshVersionKey + 1
                 )
+            }
+            if (syncPhotoTab || rState.settings.autoCleanEnabled) {
+                rerenderCurrentPhoto()
             }
         }
     }
@@ -641,7 +713,7 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportPhoto8BitColor() {
         val state = _photoState.value
-        val depth = state.depthResult ?: return
+        val depth = activePhotoDepthResult() ?: return
         val cmap = _selectedColormap.value
         viewModelScope.launch {
             _photoState.update { it.copy(isExporting = true) }
@@ -670,7 +742,7 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportPhoto8BitGrayscale() {
         val state = _photoState.value
-        val depth = state.depthResult ?: return
+        val depth = activePhotoDepthResult() ?: return
         viewModelScope.launch {
             _photoState.update { it.copy(isExporting = true) }
             val msg = withContext(Dispatchers.IO) {
@@ -698,7 +770,7 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportPhoto16BitBasRelief() {
         val state = _photoState.value
-        val depth = state.depthResult ?: return
+        val depth = activePhotoDepthResult() ?: return
         viewModelScope.launch {
             _photoState.update { it.copy(isExporting = true) }
             val msg = withContext(Dispatchers.IO) {
@@ -727,7 +799,7 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportAllDefaultColormaps() {
         val state = _photoState.value
-        val depth = state.depthResult ?: return
+        val depth = activePhotoDepthResult() ?: return
         viewModelScope.launch {
             _photoState.update { it.copy(isExporting = true) }
             val msg = withContext(Dispatchers.IO) {
@@ -760,7 +832,7 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
 
     fun shareCurrentPhotoDepth(as16Bit: Boolean = false) {
         val state = _photoState.value
-        val depth = state.depthResult ?: return
+        val depth = activePhotoDepthResult() ?: return
         val cmap = _selectedColormap.value
         viewModelScope.launch {
             _photoState.update { it.copy(isExporting = true) }

@@ -36,7 +36,7 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.udav2.mobile.model.AutoCleanPreset
 import com.udav2.mobile.model.DepthModelVariant
 import com.udav2.mobile.model.ReliefFrameMode
 import com.udav2.mobile.model.ReliefMaterial
@@ -90,6 +91,8 @@ fun ReliefStudioScreen(
     onOpenCameraTab: () -> Unit,
     onOpenModelManager: () -> Unit,
     onToggleHdFusion: (Boolean) -> Unit,
+    onRunAutoClean: (AutoCleanPreset) -> Unit,
+    onToggleAutoClean: (Boolean) -> Unit,
     onUpdateSettings: ((ReliefSettings) -> ReliefSettings) -> Unit,
     onSetMaterial: (ReliefMaterial) -> Unit,
     onSetLightAngle: (Float) -> Unit,
@@ -294,6 +297,87 @@ fun ReliefStudioScreen(
             }
         }
 
+        // --- AI Auto Detail & Clean Card ---
+        val autoOn = reliefState.settings.autoCleanEnabled
+        val activePreset = reliefState.settings.autoCleanPreset
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (autoOn) Color(0xFF152524) else StudioSurface)
+                .border(
+                    width = if (autoOn) 1.5.dp else 1.dp,
+                    color = if (autoOn) UdavTeal else StudioBorder,
+                    shape = RoundedCornerShape(14.dp)
+                )
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (autoOn) UdavTeal else UdavGold,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Column {
+                        Text(
+                            text = "AI Auto Detail & Clean",
+                            color = StudioTextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "RGB edge-snap • anti-spike clean • adaptive detail",
+                            color = StudioTextSecondary,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+                Switch(
+                    checked = autoOn,
+                    enabled = photoState.depthResult != null && !photoState.isProcessing,
+                    onCheckedChange = onToggleAutoClean,
+                    colors = SwitchDefaults.colors(checkedTrackColor = UdavTeal)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                AutoCleanPreset.entries.forEach { preset ->
+                    val isSelected = autoOn && activePreset == preset
+                    FilterChip(
+                        selected = isSelected,
+                        enabled = photoState.depthResult != null && !photoState.isProcessing,
+                        onClick = { onRunAutoClean(preset) },
+                        label = {
+                            Text(
+                                text = preset.label,
+                                fontSize = 11.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = UdavTeal,
+                            selectedLabelColor = Color(0xFF042F2E)
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
         // --- Orbit 3D vs Finger Sculpt Brushes ---
         Column(
             modifier = Modifier
@@ -329,7 +413,7 @@ fun ReliefStudioScreen(
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.height(30.dp)
                         ) {
-                            Icon(Icons.Default.Undo, contentDescription = "Undo", modifier = Modifier.size(14.dp))
+                            Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Undo", fontSize = 11.sp)
                         }

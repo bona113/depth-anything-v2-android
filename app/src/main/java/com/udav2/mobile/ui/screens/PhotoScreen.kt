@@ -79,6 +79,8 @@ fun PhotoScreen(
     onSetViewMode: (DepthViewMode) -> Unit,
     onSetResolution: (InferenceResolution) -> Unit,
     onToggleInvert: () -> Unit,
+    autoCleanEnabled: Boolean,
+    onToggleAutoClean: (Boolean) -> Unit,
     onExport8BitColor: () -> Unit,
     onExport8BitGray: () -> Unit,
     onExport16Bit: () -> Unit,
@@ -275,6 +277,30 @@ fun PhotoScreen(
                         )
                     )
                 }
+
+                Spacer(Modifier.height(6.dp))
+
+                FilterChip(
+                    selected = autoCleanEnabled,
+                    enabled = state.depthResult != null && !state.isProcessing,
+                    onClick = { onToggleAutoClean(!autoCleanEnabled) },
+                    leadingIcon = {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                    },
+                    label = {
+                        Text(
+                            text = if (autoCleanEnabled) "AI Auto Detail & Clean: ON (Tap to compare raw)"
+                            else "AI Auto Detail & Clean (Edge-Snap + Despeckle)",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = UdavTeal,
+                        selectedLabelColor = Color(0xFF042F2E)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
 
             // Export Actions Card

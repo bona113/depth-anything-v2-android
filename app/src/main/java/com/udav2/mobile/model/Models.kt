@@ -133,7 +133,15 @@ enum class StlMeshDensity(val maxGrid: Int, val label: String) {
     ULTRA(560, "Ultra (~620k tris)")
 }
 
+enum class AutoCleanPreset(val label: String, val subtitle: String) {
+    BALANCED("Auto Clean", "Balanced detail & smooth"),
+    PORTRAIT("Portrait", "Silky skin, sharp hair"),
+    CARVING("Intricate", "Max filigree & edge snap")
+}
+
 data class ReliefSettings(
+    val autoCleanEnabled: Boolean = false,
+    val autoCleanPreset: AutoCleanPreset = AutoCleanPreset.BALANCED,
     val zLimit: Float = 0.0f,           // 0f..0.75f — VistaSculpt background cut & flatten
     val gamma: Float = 1.0f,            // 0.35f..2.5f — bas-relief height curve
     val contrast: Float = 1.0f,         // 0.5f..2.0f — relief punch
