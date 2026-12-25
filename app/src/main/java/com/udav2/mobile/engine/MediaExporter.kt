@@ -215,6 +215,56 @@ object MediaExporter {
         context.startActivity(Intent.createChooser(intent, "Share Depth Map").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
+    fun saveStlToDownloads(
+        context: Context,
+        fileName: String,
+        subFolder: String = "DepthAnythingV2",
+        writer: (OutputStream) -> Unit
+    ): Uri {
+        val safeName = if (fileName.endsWith(".stl", ignoreCase = true)) fileName else "$fileName.stl"
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$subFolder")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Failed to create Downloads entry for $safeName")
+            resolver.openOutputStream(uri)?.use { writer(it) }
+                ?: throw IllegalStateException("Failed to open output stream for $safeName")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                subFolder
+            ).apply { mkdirs() }
+            val file = File(dir, safeName)
+            file.outputStream().use { writer(it) }
+            Uri.fromFile(file)
+        }
+    }
+
+    fun shareStl(context: Context, fileName: String, writer: (OutputStream) -> Unit) {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val safeName = if (fileName.endsWith(".stl", ignoreCase = true)) fileName else "$fileName.stl"
+        val file = File(dir, safeName)
+        file.outputStream().use { writer(it) }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "Share CNC 3D Relief (.STL)").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
     fun shareOrOpenVideo(context: Context, uri: Uri, share: Boolean) {
         val intent = if (share) {
             Intent(Intent.ACTION_SEND).apply {

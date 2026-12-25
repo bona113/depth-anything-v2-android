@@ -9,17 +9,25 @@ import com.udav2.mobile.engine.ColormapRegistry
 import com.udav2.mobile.engine.DepthEngine
 import com.udav2.mobile.engine.MediaExporter
 import com.udav2.mobile.engine.Png16Encoder
+import com.udav2.mobile.engine.ReliefProcessor
+import com.udav2.mobile.engine.StlExporter
 import com.udav2.mobile.engine.VideoDepthProcessor
 import com.udav2.mobile.model.BatchProgress
 import com.udav2.mobile.model.ColormapInfo
+import com.udav2.mobile.model.DepthModelVariant
 import com.udav2.mobile.model.DepthResult
 import com.udav2.mobile.model.DepthViewMode
 import com.udav2.mobile.model.InferenceResolution
+import com.udav2.mobile.model.ModelDownloadState
+import com.udav2.mobile.model.ReliefMaterial
+import com.udav2.mobile.model.ReliefSettings
+import com.udav2.mobile.model.SculptBrushMode
 import com.udav2.mobile.model.VideoLayoutMode
 import com.udav2.mobile.model.VideoProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,8 +49,23 @@ data class PhotoUiState(
     val resolution: InferenceResolution = InferenceResolution.BALANCED,
     val invertDepth: Boolean = false,
     val isProcessing: Boolean = false,
+    val processingStage: String? = null,
     val isExporting: Boolean = false,
     val statusMessage: String? = null
+)
+
+data class ReliefStudioState(
+    val settings: ReliefSettings = ReliefSettings(),
+    val processedHeightMap: FloatArray? = null,
+    val shadedBitmap: Bitmap? = null,
+    val material: ReliefMaterial = ReliefMaterial.WALNUT,
+    val lightAngleDeg: Float = 38f,
+    val brushMode: SculptBrushMode = SculptBrushMode.NONE,
+    val brushSizeNorm: Float = 0.08f,
+    val brushStrength: Float = 0.55f,
+    val meshVersionKey: Int = 0,
+    val canUndoSculpt: Boolean = false,
+    val hasSculptEdits: Boolean = false
 )
 
 class DepthViewModel(application: Application) : AndroidViewModel(application) {
@@ -58,11 +81,26 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
     private val _modelError = MutableStateFlow<String?>(null)
     val modelError: StateFlow<String?> = _modelError.asStateFlow()
 
+    private val _activeModel = MutableStateFlow(DepthModelVariant.VITS_Q8)
+    val activeModel: StateFlow<DepthModelVariant> = _activeModel.asStateFlow()
+
+    private val _installedModels = MutableStateFlow(refreshInstalledModels())
+    val installedModels: StateFlow<Set<DepthModelVariant>> = _installedModels.asStateFlow()
+
+    private val _modelDownloadState = MutableStateFlow(ModelDownloadState())
+    val modelDownloadState: StateFlow<ModelDownloadState> = _modelDownloadState.asStateFlow()
+
+    private val _hdFusionEnabled = MutableStateFlow(false)
+    val hdFusionEnabled: StateFlow<Boolean> = _hdFusionEnabled.asStateFlow()
+
     private val _selectedColormap = MutableStateFlow(colormapRegistry.getDefaultColormap())
     val selectedColormap: StateFlow<ColormapInfo> = _selectedColormap.asStateFlow()
 
     private val _photoState = MutableStateFlow(PhotoUiState())
     val photoState: StateFlow<PhotoUiState> = _photoState.asStateFlow()
+
+    private val _reliefState = MutableStateFlow(ReliefStudioState())
+    val reliefState: StateFlow<ReliefStudioState> = _reliefState.asStateFlow()
 
     private val _batchUris = MutableStateFlow<List<Uri>>(emptyList())
     val batchUris: StateFlow<List<Uri>> = _batchUris.asStateFlow()
@@ -79,20 +117,114 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
     private val _videoProgress = MutableStateFlow(VideoProgress())
     val videoProgress: StateFlow<VideoProgress> = _videoProgress.asStateFlow()
 
+    // Cached relief buffers (kept off Compose state diffing for performance)
+    private var cachedMicroDetail: FloatArray? = null
+    private var sculptDelta: FloatArray? = null
+    private val sculptUndoStack = ArrayDeque<FloatArray>()
+    private var activeFlattenTarget = 0f
+
     private var photoJob: Job? = null
+    private var reliefRecomputeJob: Job? = null
+    private var downloadJob: Job? = null
     private var batchJob: Job? = null
     private var videoJob: Job? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                depthEngine.ensureLoaded()
+                depthEngine.ensureLoaded(DepthModelVariant.VITS_Q8)
                 _modelReady.value = true
             } catch (e: Exception) {
                 _modelError.value = e.message ?: "Failed to load ONNX model"
             }
         }
     }
+
+    private fun refreshInstalledModels(): Set<DepthModelVariant> =
+        DepthModelVariant.entries.filter { depthEngine.modelManager.isInstalled(it) }.toSet()
+
+    // --- Model Manager & HD Fusion ---
+
+    fun selectModelVariant(variant: DepthModelVariant) {
+        if (!depthEngine.modelManager.isInstalled(variant)) return
+        viewModelScope.launch {
+            _modelReady.value = false
+            _modelError.value = null
+            try {
+                withContext(Dispatchers.IO) {
+                    depthEngine.ensureLoaded(variant)
+                }
+                _activeModel.value = variant
+                _modelReady.value = true
+                _photoState.update { it.copy(statusMessage = "Switched AI to ${variant.displayName}") }
+                _photoState.value.originalBitmap?.let { bmp ->
+                    runPhotoInference(bmp, _photoState.value.resolution)
+                }
+            } catch (e: Exception) {
+                _modelError.value = e.message
+                _photoState.update { it.copy(statusMessage = "Failed to load ${variant.displayName}: ${e.message}") }
+            }
+        }
+    }
+
+    fun downloadModelVariant(variant: DepthModelVariant) {
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch(Dispatchers.IO) {
+            _modelDownloadState.value = ModelDownloadState(
+                downloadingVariant = variant,
+                progress = 0f,
+                totalMb = variant.sizeMb.toFloat()
+            )
+            try {
+                depthEngine.modelManager.downloadModel(variant) { frac, dlMb, totMb ->
+                    _modelDownloadState.value = ModelDownloadState(
+                        downloadingVariant = variant,
+                        progress = frac,
+                        downloadedMb = dlMb,
+                        totalMb = totMb
+                    )
+                }
+                _installedModels.value = refreshInstalledModels()
+                _modelDownloadState.value = ModelDownloadState()
+                withContext(Dispatchers.Main) {
+                    selectModelVariant(variant)
+                }
+            } catch (e: CancellationException) {
+                _modelDownloadState.value = ModelDownloadState()
+            } catch (e: Exception) {
+                _modelDownloadState.value = ModelDownloadState(
+                    error = "Download failed: ${e.message}"
+                )
+            }
+        }
+    }
+
+    fun cancelModelDownload() {
+        downloadJob?.cancel()
+        _modelDownloadState.value = ModelDownloadState()
+    }
+
+    fun deleteModelVariant(variant: DepthModelVariant) {
+        if (variant.isBundled) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (_activeModel.value == variant) {
+                depthEngine.ensureLoaded(DepthModelVariant.VITS_Q8)
+                _activeModel.value = DepthModelVariant.VITS_Q8
+            }
+            depthEngine.modelManager.deleteModel(variant)
+            _installedModels.value = refreshInstalledModels()
+        }
+    }
+
+    fun setHdFusionEnabled(enabled: Boolean) {
+        if (_hdFusionEnabled.value == enabled) return
+        _hdFusionEnabled.value = enabled
+        _photoState.value.originalBitmap?.let { bmp ->
+            runPhotoInference(bmp, _photoState.value.resolution)
+        }
+    }
+
+    // --- Photo & Colormap ---
 
     fun selectColormap(cmap: ColormapInfo) {
         _selectedColormap.value = cmap
@@ -126,6 +258,7 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     sourceUri = uri,
                     isProcessing = true,
+                    processingStage = "Loading photo...",
                     statusMessage = null
                 )
             }
@@ -137,10 +270,13 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
             val (name, bmp) = loaded
             if (bmp == null) {
                 _photoState.update {
-                    it.copy(isProcessing = false, statusMessage = "Could not decode image")
+                    it.copy(isProcessing = false, processingStage = null, statusMessage = "Could not decode image")
                 }
                 return@launch
             }
+            sculptDelta = null
+            sculptUndoStack.clear()
+            cachedMicroDetail = null
             _photoState.update {
                 it.copy(
                     sourceName = name,
@@ -150,6 +286,14 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
                     grayscaleBitmap = null
                 )
             }
+            _reliefState.update {
+                it.copy(
+                    processedHeightMap = null,
+                    shadedBitmap = null,
+                    canUndoSculpt = false,
+                    hasSculptEdits = false
+                )
+            }
             runPhotoInference(bmp, _photoState.value.resolution)
         }
     }
@@ -157,27 +301,65 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
     private fun runPhotoInference(bitmap: Bitmap, resolution: InferenceResolution) {
         photoJob?.cancel()
         photoJob = viewModelScope.launch {
-            _photoState.update { it.copy(isProcessing = true, statusMessage = null) }
+            val useHd = _hdFusionEnabled.value
+            _photoState.update {
+                it.copy(
+                    isProcessing = true,
+                    processingStage = if (useHd) "Starting Multi-Scale HD Fusion..." else "Running ${_activeModel.value.displayName}...",
+                    statusMessage = null
+                )
+            }
             try {
                 val cmap = _selectedColormap.value
                 val invert = _photoState.value.invertDepth
-                val (depth, colored, gray) = withContext(Dispatchers.Default) {
-                    val result = depthEngine.estimateDepth(bitmap, targetSize = resolution.size)
-                    // Render preview at reasonable display dimensions for silky UI
+                val reliefSettings = _reliefState.value.settings
+                val mat = _reliefState.value.material
+                val lightDeg = _reliefState.value.lightAngleDeg
+
+                val computed = withContext(Dispatchers.Default) {
+                    val result = depthEngine.estimateDepth(
+                        bitmap = bitmap,
+                        targetSize = resolution.size,
+                        hdTiledFusion = useHd
+                    ) { stage ->
+                        _photoState.update { it.copy(processingStage = stage) }
+                    }
                     val previewScale = minOf(1f, 1280f / maxOf(bitmap.width, bitmap.height).toFloat())
                     val pw = (bitmap.width * previewScale).toInt().coerceAtLeast(1)
                     val ph = (bitmap.height * previewScale).toInt().coerceAtLeast(1)
                     val cBmp = colormapRegistry.renderDepthBitmap(result, cmap.index, invert, false, pw, ph)
                     val gBmp = colormapRegistry.renderDepthBitmap(result, cmap.index, invert, true, pw, ph)
-                    Triple(result, cBmp, gBmp)
+
+                    val micro = ReliefProcessor.extractMicroDetail(bitmap, result.depthWidth, result.depthHeight)
+                    val delta = FloatArray(result.depthWidth * result.depthHeight)
+                    val heightMap = ReliefProcessor.processRelief(result, micro, delta, reliefSettings)
+                    val shaded = ReliefProcessor.renderShadedReliefBitmap(heightMap, result.depthWidth, result.depthHeight, mat, lightDeg)
+
+                    Triple(Triple(result, cBmp, gBmp), Triple(micro, delta, heightMap), shaded)
                 }
+
+                val (photoTri, reliefTri, shadedBmp) = computed
+                cachedMicroDetail = reliefTri.first
+                sculptDelta = reliefTri.second
+                sculptUndoStack.clear()
+
                 _modelReady.value = true
                 _photoState.update {
                     it.copy(
-                        depthResult = depth,
-                        colorizedBitmap = colored,
-                        grayscaleBitmap = gray,
-                        isProcessing = false
+                        depthResult = photoTri.first,
+                        colorizedBitmap = photoTri.second,
+                        grayscaleBitmap = photoTri.third,
+                        isProcessing = false,
+                        processingStage = null
+                    )
+                }
+                _reliefState.update {
+                    it.copy(
+                        processedHeightMap = reliefTri.third,
+                        shadedBitmap = shadedBmp,
+                        meshVersionKey = it.meshVersionKey + 1,
+                        canUndoSculpt = false,
+                        hasSculptEdits = false
                     )
                 }
             } catch (e: CancellationException) {
@@ -186,6 +368,7 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
                 _photoState.update {
                     it.copy(
                         isProcessing = false,
+                        processingStage = null,
                         statusMessage = "Inference error: ${e.message}"
                     )
                 }
@@ -210,6 +393,251 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
             _photoState.update { it.copy(colorizedBitmap = colored, grayscaleBitmap = gray) }
         }
     }
+
+    // --- 3D Relief Studio Controls & Finger Sculpting ---
+
+    fun updateReliefSettings(transform: (ReliefSettings) -> ReliefSettings) {
+        val old = _reliefState.value.settings
+        val updated = transform(old)
+        _reliefState.update { it.copy(settings = updated) }
+
+        val geometryChanged = old.zLimit != updated.zLimit ||
+            old.gamma != updated.gamma ||
+            old.contrast != updated.contrast ||
+            old.smoothStrength != updated.smoothStrength ||
+            old.fineDetail != updated.fineDetail ||
+            old.frameMode != updated.frameMode ||
+            old.frameMargin != updated.frameMargin ||
+            old.invertDepth != updated.invertDepth
+
+        if (geometryChanged) {
+            scheduleReliefRecompute(debounceMs = 45L)
+        }
+    }
+
+    fun resetReliefSettings() {
+        _reliefState.update { it.copy(settings = ReliefSettings()) }
+        scheduleReliefRecompute(debounceMs = 0L)
+    }
+
+    fun setReliefMaterial(material: ReliefMaterial) {
+        _reliefState.update { it.copy(material = material) }
+        rerenderShaded2D()
+    }
+
+    fun setReliefLightAngle(deg: Float) {
+        _reliefState.update { it.copy(lightAngleDeg = deg) }
+        if (_reliefState.value.brushMode != SculptBrushMode.NONE) {
+            rerenderShaded2D()
+        }
+    }
+
+    fun setSculptBrushMode(mode: SculptBrushMode) {
+        _reliefState.update { it.copy(brushMode = mode) }
+        if (mode != SculptBrushMode.NONE) {
+            rerenderShaded2D()
+        }
+    }
+
+    fun setSculptBrushSize(norm: Float) {
+        _reliefState.update { it.copy(brushSizeNorm = norm) }
+    }
+
+    fun setSculptBrushStrength(strength: Float) {
+        _reliefState.update { it.copy(brushStrength = strength) }
+    }
+
+    fun onSculptStroke(normX: Float, normY: Float, isStrokeStart: Boolean) {
+        val dr = _photoState.value.depthResult ?: return
+        val delta = sculptDelta ?: return
+        val currentMap = _reliefState.value.processedHeightMap ?: return
+        val rState = _reliefState.value
+        val mode = rState.brushMode
+        if (mode == SculptBrushMode.NONE) return
+
+        val w = dr.depthWidth
+        val h = dr.depthHeight
+
+        if (isStrokeStart) {
+            if (sculptUndoStack.size >= 15) sculptUndoStack.removeFirst()
+            sculptUndoStack.addLast(delta.copyOf())
+            val sx = (normX * (w - 1)).toInt().coerceIn(0, w - 1)
+            val sy = (normY * (h - 1)).toInt().coerceIn(0, h - 1)
+            activeFlattenTarget = currentMap[sy * w + sx]
+        }
+
+        ReliefProcessor.applySculptBrush(
+            sculptDelta = delta,
+            workingHeight = currentMap,
+            w = w,
+            h = h,
+            normX = normX,
+            normY = normY,
+            radiusNorm = rState.brushSizeNorm,
+            strength = rState.brushStrength,
+            mode = mode,
+            flattenTargetHeight = activeFlattenTarget
+        )
+
+        // Fast immediate update of heightmap + 2D shaded canvas for smooth finger drawing
+        val updatedMap = ReliefProcessor.processRelief(dr, cachedMicroDetail, delta, rState.settings)
+        val shaded = ReliefProcessor.renderShadedReliefBitmap(
+            updatedMap, w, h, rState.material, rState.lightAngleDeg
+        )
+        _reliefState.update {
+            it.copy(
+                processedHeightMap = updatedMap,
+                shadedBitmap = shaded,
+                canUndoSculpt = sculptUndoStack.isNotEmpty(),
+                hasSculptEdits = true
+            )
+        }
+    }
+
+    fun onSculptStrokeFinished() {
+        // Bump 3D mesh version so switching back to Orbit 3D immediately uploads the sculpted mesh
+        _reliefState.update { it.copy(meshVersionKey = it.meshVersionKey + 1) }
+    }
+
+    fun undoSculpt() {
+        if (sculptUndoStack.isEmpty()) return
+        sculptDelta = sculptUndoStack.removeLast()
+        val hasAny = sculptDelta?.any { it != 0f } == true
+        _reliefState.update {
+            it.copy(canUndoSculpt = sculptUndoStack.isNotEmpty(), hasSculptEdits = hasAny)
+        }
+        scheduleReliefRecompute(debounceMs = 0L)
+    }
+
+    fun resetSculpt() {
+        val dr = _photoState.value.depthResult ?: return
+        sculptDelta = FloatArray(dr.depthWidth * dr.depthHeight)
+        sculptUndoStack.clear()
+        _reliefState.update { it.copy(canUndoSculpt = false, hasSculptEdits = false) }
+        scheduleReliefRecompute(debounceMs = 0L)
+    }
+
+    private fun scheduleReliefRecompute(debounceMs: Long) {
+        reliefRecomputeJob?.cancel()
+        reliefRecomputeJob = viewModelScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            val dr = _photoState.value.depthResult ?: return@launch
+            val rState = _reliefState.value
+            val (heightMap, shaded) = withContext(Dispatchers.Default) {
+                val map = ReliefProcessor.processRelief(dr, cachedMicroDetail, sculptDelta, rState.settings)
+                val bmp = ReliefProcessor.renderShadedReliefBitmap(
+                    map, dr.depthWidth, dr.depthHeight, rState.material, rState.lightAngleDeg
+                )
+                map to bmp
+            }
+            _reliefState.update {
+                it.copy(
+                    processedHeightMap = heightMap,
+                    shadedBitmap = shaded,
+                    meshVersionKey = it.meshVersionKey + 1
+                )
+            }
+        }
+    }
+
+    private fun rerenderShaded2D() {
+        val dr = _photoState.value.depthResult ?: return
+        val hMap = _reliefState.value.processedHeightMap ?: return
+        val mat = _reliefState.value.material
+        val lightDeg = _reliefState.value.lightAngleDeg
+        viewModelScope.launch {
+            val bmp = withContext(Dispatchers.Default) {
+                ReliefProcessor.renderShadedReliefBitmap(hMap, dr.depthWidth, dr.depthHeight, mat, lightDeg)
+            }
+            _reliefState.update { it.copy(shadedBitmap = bmp) }
+        }
+    }
+
+    // --- CNC Exports (STL + Sculpted 16-bit PNG) ---
+
+    fun exportReliefStl(share: Boolean) {
+        val dr = _photoState.value.depthResult ?: return
+        val hMap = _reliefState.value.processedHeightMap ?: return
+        val s = _reliefState.value.settings
+        val baseName = _photoState.value.sourceName
+        viewModelScope.launch {
+            _photoState.update { it.copy(isExporting = true) }
+            val msg = withContext(Dispatchers.IO) {
+                try {
+                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                    val fileName = "${baseName}_cnc_${s.widthMm.toInt()}mm_${s.reliefDepthMm.toInt()}z_$stamp.stl"
+                    if (share) {
+                        var triCount = 0
+                        MediaExporter.shareStl(appContext, fileName) { out ->
+                            val stats = StlExporter.writeWatertightBinaryStl(
+                                heightMap = hMap,
+                                srcWidth = dr.depthWidth,
+                                srcHeight = dr.depthHeight,
+                                widthMm = s.widthMm,
+                                reliefDepthMm = s.reliefDepthMm,
+                                baseThicknessMm = s.baseThicknessMm,
+                                maxGridDim = s.stlDensity.maxGrid,
+                                output = out
+                            )
+                            triCount = stats.triangleCount
+                        }
+                        "Sharing watertight STL (${triCount / 1000}k tris)"
+                    } else {
+                        var statsLabel = ""
+                        MediaExporter.saveStlToDownloads(appContext, fileName) { out ->
+                            val stats = StlExporter.writeWatertightBinaryStl(
+                                heightMap = hMap,
+                                srcWidth = dr.depthWidth,
+                                srcHeight = dr.depthHeight,
+                                widthMm = s.widthMm,
+                                reliefDepthMm = s.reliefDepthMm,
+                                baseThicknessMm = s.baseThicknessMm,
+                                maxGridDim = s.stlDensity.maxGrid,
+                                output = out
+                            )
+                            statsLabel = "${stats.widthMm.toInt()}×${stats.heightMm.toInt()}×${stats.maxZMm.toInt()}mm, ${stats.triangleCount / 1000}k tris"
+                        }
+                        "Saved CNC STL ($statsLabel) to Downloads/DepthAnythingV2"
+                    }
+                } catch (e: Exception) {
+                    "STL export failed: ${e.message}"
+                }
+            }
+            _photoState.update { it.copy(isExporting = false, statusMessage = msg) }
+        }
+    }
+
+    fun exportSculpted16BitPng() {
+        val dr = _photoState.value.depthResult ?: return
+        val hMap = _reliefState.value.processedHeightMap ?: return
+        val baseName = _photoState.value.sourceName
+        viewModelScope.launch {
+            _photoState.update { it.copy(isExporting = true) }
+            val msg = withContext(Dispatchers.IO) {
+                try {
+                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                    val fileName = "${baseName}_cnc_relief_16bit_$stamp.png"
+                    MediaExporter.savePngToGallery(appContext, fileName) { out ->
+                        Png16Encoder.encode16BitGrayscalePng(
+                            normalizedDepth = hMap,
+                            srcWidth = dr.depthWidth,
+                            srcHeight = dr.depthHeight,
+                            outWidth = dr.origWidth,
+                            outHeight = dr.origHeight,
+                            invert = false, // Already applied inside processedHeightMap
+                            output = out
+                        )
+                    }
+                    "Saved CNC 16-bit Relief PNG (${dr.origWidth}×${dr.origHeight}) to Pictures/DepthAnythingV2"
+                } catch (e: Exception) {
+                    "16-bit relief export failed: ${e.message}"
+                }
+            }
+            _photoState.update { it.copy(isExporting = false, statusMessage = msg) }
+        }
+    }
+
+    // --- Standard Photo Exports ---
 
     fun exportPhoto8BitColor() {
         val state = _photoState.value
@@ -403,11 +831,11 @@ class DepthViewModel(application: Application) : AndroidViewModel(application) {
                 isRunning = true,
                 currentIndex = 0,
                 totalCount = uris.size,
-                logs = listOf("Starting batch of ${uris.size} images (${cmap.name}, ${resolution.label})...")
+                logs = listOf("Starting batch of ${uris.size} images (${_activeModel.value.displayName}, ${cmap.name}, ${resolution.label})...")
             )
 
             try {
-                depthEngine.ensureLoaded()
+                depthEngine.ensureLoaded(_activeModel.value)
                 _modelReady.value = true
 
                 for ((idx, uri) in uris.withIndex()) {

@@ -18,8 +18,62 @@ data class DepthResult(
     val origHeight: Int,
     val rawMin: Float,
     val rawMax: Float,
-    val inferenceTimeMs: Long
+    val inferenceTimeMs: Long,
+    val modelLabel: String = "ViT-S Q8",
+    val usedHdFusion: Boolean = false
 )
+
+enum class DepthModelVariant(
+    val id: String,
+    val displayName: String,
+    val badge: String,
+    val sizeMb: Int,
+    val fileName: String,
+    val downloadUrl: String?,
+    val isBundled: Boolean,
+    val description: String
+) {
+    VITS_Q8(
+        id = "vits_q8",
+        displayName = "Small (INT8)",
+        badge = "Bundled • 26 MB",
+        sizeMb = 26,
+        fileName = "depth_anything_v2_vits_q8.onnx",
+        downloadUrl = null,
+        isBundled = true,
+        description = "Fastest offline model, great for previews & video"
+    ),
+    VITS_FP16(
+        id = "vits_fp16",
+        displayName = "Small (FP16)",
+        badge = "47 MB",
+        sizeMb = 47,
+        fileName = "depth_anything_v2_vits_fp16.onnx",
+        downloadUrl = "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_fp16.onnx",
+        isBundled = false,
+        description = "Full FP16 precision — smoother wood & facial gradients"
+    ),
+    VITB_Q8(
+        id = "vitb_q8",
+        displayName = "Base (INT8)",
+        badge = "98 MB • CNC Recommended",
+        sizeMb = 98,
+        fileName = "depth_anything_v2_vitb_q8.onnx",
+        downloadUrl = "https://huggingface.co/onnx-community/depth-anything-v2-base/resolve/main/onnx/model_quantized.onnx",
+        isBundled = false,
+        description = "4× larger backbone — dramatically sharper faces & carvings"
+    ),
+    VITL_Q8(
+        id = "vitl_q8",
+        displayName = "Large (INT8)",
+        badge = "331 MB • Studio Max",
+        sizeMb = 331,
+        fileName = "depth_anything_v2_vitl_q8.onnx",
+        downloadUrl = "https://huggingface.co/onnx-community/depth-anything-v2-large/resolve/main/onnx/model_quantized.onnx",
+        isBundled = false,
+        description = "Desktop UDAV2 ViT-Large quality (needs 6GB+ RAM)"
+    )
+}
 
 enum class InferenceResolution(val size: Int, val label: String, val subtitle: String) {
     FAST(252, "252px", "Fastest"),
@@ -40,6 +94,68 @@ enum class VideoLayoutMode(val label: String, val subtitle: String) {
     COLORIZED("Depth Color", "Colormapped MP4"),
     GRAYSCALE("Depth Gray", "Grayscale MP4")
 }
+
+enum class ReliefFrameMode(val label: String) {
+    NONE("Full"),
+    VIGNETTE("Soft Edge"),
+    RECT_FRAME("Plaque"),
+    OVAL("Oval"),
+    CIRCLE("Coin")
+}
+
+enum class ReliefMaterial(
+    val label: String,
+    val baseR: Float,
+    val baseG: Float,
+    val baseB: Float,
+    val specStrength: Float,
+    val shininess: Float
+) {
+    WALNUT("Walnut", 0.44f, 0.27f, 0.16f, 0.28f, 24f),
+    OAK("Oak Wood", 0.72f, 0.56f, 0.37f, 0.22f, 18f),
+    CLAY("Sculpt Clay", 0.76f, 0.46f, 0.36f, 0.18f, 16f),
+    MARBLE("Marble", 0.90f, 0.90f, 0.88f, 0.40f, 36f),
+    BRONZE("Bronze", 0.68f, 0.50f, 0.25f, 0.72f, 48f),
+    SILVER("Silver", 0.80f, 0.82f, 0.85f, 0.82f, 64f)
+}
+
+enum class SculptBrushMode(val label: String) {
+    NONE("Orbit 3D"),
+    RAISE("Raise +"),
+    LOWER("Lower -"),
+    SMOOTH("Smooth"),
+    FLATTEN("Flatten")
+}
+
+enum class StlMeshDensity(val maxGrid: Int, val label: String) {
+    MEDIUM(280, "Medium (~150k tris)"),
+    HIGH(420, "High (~350k tris)"),
+    ULTRA(560, "Ultra (~620k tris)")
+}
+
+data class ReliefSettings(
+    val zLimit: Float = 0.0f,           // 0f..0.75f — VistaSculpt background cut & flatten
+    val gamma: Float = 1.0f,            // 0.35f..2.5f — bas-relief height curve
+    val contrast: Float = 1.0f,         // 0.5f..2.0f — relief punch
+    val smoothStrength: Float = 0.20f,  // 0f..1f — edge-preserving bilateral smooth
+    val fineDetail: Float = 0.25f,      // 0f..1f — high-pass micro-detail carving boost
+    val frameMode: ReliefFrameMode = ReliefFrameMode.NONE,
+    val frameMargin: Float = 0.08f,     // 0.03f..0.22f
+    val invertDepth: Boolean = false,
+    // Physical CNC dimensions (mm)
+    val widthMm: Float = 150f,
+    val reliefDepthMm: Float = 12f,
+    val baseThicknessMm: Float = 4f,
+    val stlDensity: StlMeshDensity = StlMeshDensity.HIGH
+)
+
+data class ModelDownloadState(
+    val downloadingVariant: DepthModelVariant? = null,
+    val progress: Float = 0f,
+    val downloadedMb: Float = 0f,
+    val totalMb: Float = 0f,
+    val error: String? = null
+)
 
 data class BatchProgress(
     val isRunning: Boolean = false,

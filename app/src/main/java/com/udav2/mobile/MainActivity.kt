@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -37,6 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,9 +51,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.udav2.mobile.ui.DepthViewModel
+import com.udav2.mobile.ui.components.ModelManagerSheet
 import com.udav2.mobile.ui.screens.BatchScreen
 import com.udav2.mobile.ui.screens.CameraScreen
 import com.udav2.mobile.ui.screens.PhotoScreen
+import com.udav2.mobile.ui.screens.ReliefStudioScreen
 import com.udav2.mobile.ui.screens.VideoScreen
 import com.udav2.mobile.ui.theme.DepthAnythingTheme
 import com.udav2.mobile.ui.theme.StudioBg
@@ -83,6 +88,7 @@ class MainActivity : ComponentActivity() {
 private fun DepthAnythingApp(viewModel: DepthViewModel) {
     val tabs = remember {
         listOf(
+            NavTab("Relief 3D", Icons.Default.ViewInAr),
             NavTab("Photo", Icons.Default.Image),
             NavTab("Camera", Icons.Default.CameraAlt),
             NavTab("Batch", Icons.Default.Collections),
@@ -91,10 +97,18 @@ private fun DepthAnythingApp(viewModel: DepthViewModel) {
     }
 
     var activeTab by remember { mutableIntStateOf(0) }
+    var showModelManager by remember { mutableStateOf(false) }
+
     val modelReady by viewModel.modelReady.collectAsState()
     val modelError by viewModel.modelError.collectAsState()
+    val activeModel by viewModel.activeModel.collectAsState()
+    val installedModels by viewModel.installedModels.collectAsState()
+    val downloadState by viewModel.modelDownloadState.collectAsState()
+    val hdFusionEnabled by viewModel.hdFusionEnabled.collectAsState()
+
     val selectedColormap by viewModel.selectedColormap.collectAsState()
     val photoState by viewModel.photoState.collectAsState()
+    val reliefState by viewModel.reliefState.collectAsState()
     val batchUris by viewModel.batchUris.collectAsState()
     val batchProgress by viewModel.batchProgress.collectAsState()
     val videoUri by viewModel.selectedVideoUri.collectAsState()
@@ -111,11 +125,24 @@ private fun DepthAnythingApp(viewModel: DepthViewModel) {
         }
     }
 
+    if (showModelManager) {
+        ModelManagerSheet(
+            activeVariant = activeModel,
+            installedVariants = installedModels,
+            downloadState = downloadState,
+            onSelectVariant = { viewModel.selectModelVariant(it) },
+            onDownloadVariant = { viewModel.downloadModelVariant(it) },
+            onCancelDownload = { viewModel.cancelModelDownload() },
+            onDeleteVariant = { viewModel.deleteModelVariant(it) },
+            onDismiss = { showModelManager = false }
+        )
+    }
+
     Scaffold(
         containerColor = StudioBg,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            if (activeTab != 1) { // Hide top bar in full-bleed Camera tab
+            if (activeTab != 2) { // Hide top bar in full-bleed Camera tab
                 TopAppBar(
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = StudioSurface,
@@ -127,7 +154,7 @@ private fun DepthAnythingApp(viewModel: DepthViewModel) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = "Depth Anything V2",
+                                text = if (activeTab == 0) "CNC Relief Studio" else "Depth Anything V2",
                                 fontSize = 17.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -136,12 +163,14 @@ private fun DepthAnythingApp(viewModel: DepthViewModel) {
                     actions = {
                         val badgeColor = when {
                             modelError != null -> UdavOrange
+                            downloadState.downloadingVariant != null -> UdavGold
                             modelReady -> UdavTeal
                             else -> UdavGold
                         }
                         val badgeText = when {
                             modelError != null -> "Model Error"
-                            modelReady -> "ViT-S Offline"
+                            downloadState.downloadingVariant != null -> "Downloading ${(downloadState.progress * 100).toInt()}%"
+                            modelReady -> "${activeModel.displayName} ▾"
                             else -> "Loading AI…"
                         }
                         Row(
@@ -150,7 +179,8 @@ private fun DepthAnythingApp(viewModel: DepthViewModel) {
                                 .padding(end = 12.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(badgeColor.copy(alpha = 0.16f))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .clickable { showModelManager = true }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -180,11 +210,11 @@ private fun DepthAnythingApp(viewModel: DepthViewModel) {
                         selected = activeTab == idx,
                         onClick = { activeTab = idx },
                         icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label, fontSize = 11.sp) },
+                        label = { Text(tab.label, fontSize = 10.sp) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = Color.White,
-                            selectedTextColor = UdavOrange,
-                            indicatorColor = UdavOrange,
+                            selectedTextColor = if (idx == 0) UdavTeal else UdavOrange,
+                            indicatorColor = if (idx == 0) UdavTeal else UdavOrange,
                             unselectedIconColor = StudioTextSecondary,
                             unselectedTextColor = StudioTextSecondary
                         )
@@ -199,13 +229,37 @@ private fun DepthAnythingApp(viewModel: DepthViewModel) {
                 .padding(innerPadding)
         ) {
             when (activeTab) {
-                0 -> PhotoScreen(
+                0 -> ReliefStudioScreen(
+                    photoState = photoState,
+                    reliefState = reliefState,
+                    activeModel = activeModel,
+                    hdFusionEnabled = hdFusionEnabled,
+                    onPickPhoto = { viewModel.loadPhotoUri(it) },
+                    onOpenCameraTab = { activeTab = 2 },
+                    onOpenModelManager = { showModelManager = true },
+                    onToggleHdFusion = { viewModel.setHdFusionEnabled(it) },
+                    onUpdateSettings = { viewModel.updateReliefSettings(it) },
+                    onSetMaterial = { viewModel.setReliefMaterial(it) },
+                    onSetLightAngle = { viewModel.setReliefLightAngle(it) },
+                    onSetBrushMode = { viewModel.setSculptBrushMode(it) },
+                    onSetBrushSize = { viewModel.setSculptBrushSize(it) },
+                    onSetBrushStrength = { viewModel.setSculptBrushStrength(it) },
+                    onSculptStroke = { x, y, start -> viewModel.onSculptStroke(x, y, start) },
+                    onSculptStrokeFinished = { viewModel.onSculptStrokeFinished() },
+                    onUndoSculpt = { viewModel.undoSculpt() },
+                    onResetSculpt = { viewModel.resetSculpt() },
+                    onResetSettings = { viewModel.resetReliefSettings() },
+                    onExportStl = { share -> viewModel.exportReliefStl(share) },
+                    onExportSculpted16Bit = { viewModel.exportSculpted16BitPng() }
+                )
+
+                1 -> PhotoScreen(
                     state = photoState,
                     selectedColormap = selectedColormap,
                     defaultColormaps = viewModel.colormapRegistry.defaultColormaps,
                     allColormaps = viewModel.colormapRegistry.allColormaps,
                     onPickPhoto = { viewModel.loadPhotoUri(it) },
-                    onOpenCameraTab = { activeTab = 1 },
+                    onOpenCameraTab = { activeTab = 2 },
                     onSelectColormap = { viewModel.selectColormap(it) },
                     onSetViewMode = { viewModel.setViewMode(it) },
                     onSetResolution = { viewModel.setPhotoResolution(it) },
@@ -217,14 +271,14 @@ private fun DepthAnythingApp(viewModel: DepthViewModel) {
                     onShare = { viewModel.shareCurrentPhotoDepth(it) }
                 )
 
-                1 -> CameraScreen(
+                2 -> CameraScreen(
                     onPhotoCaptured = { uri ->
                         viewModel.loadPhotoUri(uri)
                         activeTab = 0
                     }
                 )
 
-                2 -> BatchScreen(
+                3 -> BatchScreen(
                     selectedUris = batchUris,
                     progress = batchProgress,
                     selectedColormap = selectedColormap,
@@ -238,7 +292,7 @@ private fun DepthAnythingApp(viewModel: DepthViewModel) {
                     onCancelBatch = { viewModel.cancelBatch() }
                 )
 
-                3 -> VideoScreen(
+                4 -> VideoScreen(
                     selectedVideoUri = videoUri,
                     selectedVideoName = videoName,
                     progress = videoProgress,
